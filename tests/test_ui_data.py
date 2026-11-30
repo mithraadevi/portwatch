@@ -11,7 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chain
 import storage
 import ui_data
+import drift
 from test_chain import scan as chained_scan
+from test_drift import make_scan
 from test_migration import make_legacy_db, make_v2_db
 
 
@@ -117,6 +119,70 @@ class TestNetworkExposure(unittest.TestCase):
     def test_unset_or_open_addresses_count_as_exposed(self):
         for exposed in (None, "", "0.0.0.0", "::", "192.168.1.20"):
             self.assertTrue(ui_data.is_network_exposed(exposed), exposed)
+
+
+class TestDriftHelpers(unittest.TestCase):
+    def listed(self, *pairs):
+        """Build storage.list_scans()-style entries, newest first, from (id, address) pairs."""
+        return [{"id": i, "resolved_ip": ip} for i, ip in pairs]
+
+    def test_default_pair_prefers_an_earlier_scan_of_the_same_address(self):
+        scans = self.listed((5, "10.0.0.1"), (4, "10.0.0.2"), (3, "10.0.0.1"), (2, "10.0.0.2"))
+        self.assertEqual(ui_data.default_pair(scans), (3, 5))
+
+    def test_default_pair_falls_back_to_the_second_newest(self):
+        scans = self.listed((3, "10.0.0.1"), (2, "10.0.0.2"), (1, "10.0.0.3"))
+        self.assertEqual(ui_data.default_pair(scans), (2, 3))
+
+    def test_default_pair_needs_two_scans(self):
+        self.assertIsNone(ui_data.default_pair([]))
+        self.assertIsNone(ui_data.default_pair(self.listed((1, "10.0.0.1"))))
+
+    def test_headlines_cover_the_four_outcomes(self):
+        clean = drift.compare_scans(make_scan(1), make_scan(2))
+        self.assertEqual(ui_data.drift_headline(clean)[0], "success")
+
+        opened = drift.compare_scans(make_scan(1), make_scan(2, open_ports={405: ("ssh", "x", "high")}))
+        self.assertEqual(ui_data.drift_headline(opened), ("warning", "Drift detected between these two scans."))
+
+        rules = drift.compare_scans(make_scan(1, open_ports={405: ("unknown", "", "unknown")}, rules_version=None),
+                                    make_scan(2, open_ports={405: ("ssh", "", "low")}))
+        level, text = ui_data.drift_headline(rules)
+        self.assertEqual(level, "info")
+        self.assertIn("identification rules", text)
+
+        blocked = drift.compare_scans(make_scan(1, ip="10.0.0.1"), make_scan(2, ip="10.0.0.2"))
+        self.assertEqual(ui_data.drift_headline(blocked), ("warning", "These scans were not compared."))
+
+    def test_counts_and_tables(self):
+        a = make_scan(1, open_ports={402: ("http", "SimpleHTTP/0.6", "high"), 405: ("ssh", "OpenSSH_9.6", "high")},
+                      states={409: "NO_RESPONSE"})
+        b = make_scan(2, open_ports={405: ("telnet", "", "high"), 407: ("ftp", "", "high")})
+        result = drift.compare_scans(a, b)
+        counts = ui_data.drift_counts(result)
+        self.assertEqual((counts["Newly opened"], counts["Newly closed"], counts["Service changes"],
+                          counts["Severity changes"], counts["Not compared"]), (1, 1, 1, 1, 1))
+        tables = ui_data.drift_tables(result)
+        self.assertEqual(tables["Newly opened ports"][0]["Port"], 407)
+        self.assertEqual(tables["Newly closed ports"][0]["Port"], 402)
+        change = tables["Service changes"][0]
+        self.assertEqual((change["Before"], change["After"], change["Why"]),
+                         ("ssh (OpenSSH_9.6)", "telnet", "changed on the target"))
+        self.assertEqual(tables["Severity changes"][0]["After"], "Critical")
+        self.assertEqual(tables["Not compared (no definite answer in one scan)"][0],
+                         {"Port": 409, "Older scan": "NO_RESPONSE", "Newer scan": "CLOSED"})
+
+    def test_untrusted_product_text_is_passed_through_unchanged(self):
+        hostile = "<b>x</b> [link](http://evil.example)"
+        result = drift.compare_scans(make_scan(1), make_scan(2, open_ports={405: ("http", hostile, "high")}))
+        self.assertEqual(ui_data.drift_tables(result)["Newly opened ports"][0]["Product"], hostile)
+
+    def test_rules_differences_are_labelled_in_the_tables(self):
+        result = drift.compare_scans(make_scan(1, open_ports={405: ("unknown", "", "unknown")}, rules_version=None),
+                                     make_scan(2, open_ports={405: ("ssh", "", "low")}))
+        tables = ui_data.drift_tables(result)
+        self.assertEqual(tables["Service changes"][0]["Why"], "identification rules differ")
+        self.assertEqual(tables["Severity changes"][0]["Why"], "identification rules differ")
 
 
 class TestTablesAndLabels(unittest.TestCase):

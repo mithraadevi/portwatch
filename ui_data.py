@@ -203,3 +203,78 @@ def scan_view(scan):
         "banners": banner_rows(scan),
         "unchecked": unchecked_rows(scan),
     }
+
+
+# ---------- Drift page ----------
+
+def default_pair(scans):
+    """(older_id, newer_id) to pre-select on the Drift page, or None if fewer than two scans.
+
+    'scans' is storage.list_scans() output (newest first). The newer scan is the newest
+    one; the older scan is the most recent earlier scan of the SAME address, because only
+    those can be compared fairly. If none exists, it falls back to the second newest.
+    """
+    if len(scans) < 2:
+        return None
+    newest = scans[0]
+    for earlier in scans[1:]:
+        if earlier["resolved_ip"] == newest["resolved_ip"]:
+            return earlier["id"], newest["id"]
+    return scans[1]["id"], newest["id"]
+
+
+_REASONS = {"target_changed": "changed on the target",
+            "rules_differ": "identification rules differ"}
+
+
+def drift_counts(result):
+    """Numbers shown above the drift tables."""
+    return {
+        "Compared": result["compared_ports"],
+        "Newly opened": len(result["newly_opened"]),
+        "Newly closed": len(result["newly_closed"]),
+        "Service changes": len(result["service_changed"]),
+        "Severity changes": len(result["severity_changed"]),
+        "Not compared": len(result["unknown_ports"]),
+    }
+
+
+def drift_headline(result):
+    """(level, text) for the headline of a comparison. The text is always fixed wording."""
+    if not result["comparable"]:
+        return "warning", "These scans were not compared."
+    if result["has_drift"]:
+        return "warning", "Drift detected between these two scans."
+    rules_only = any(c["reason"] == "rules_differ"
+                     for c in result["service_changed"] + result["severity_changed"])
+    if rules_only:
+        return "info", ("No change in port states. The label changes below come from differing "
+                        "identification rules, not from the target.")
+    return "success", "No drift in the compared ports."
+
+
+def _port_row(item):
+    return {"Port": item["port"], "Service": item.get("service") or "",
+            "Product": item.get("product") or ""}
+
+
+def drift_tables(result):
+    """Rows for each drift table. Product text comes from banners and is untrusted."""
+    return {
+        "Newly opened ports": [_port_row(i) for i in result["newly_opened"]],
+        "Newly closed ports": [_port_row(i) for i in result["newly_closed"]],
+        "Service changes": [{
+            "Port": c["port"],
+            "Before": c["old_service"] + (f" ({c['old_product']})" if c["old_product"] else ""),
+            "After": c["new_service"] + (f" ({c['new_product']})" if c["new_product"] else ""),
+            "Why": _REASONS[c["reason"]],
+        } for c in result["service_changed"]],
+        "Severity changes": [{
+            "Port": c["port"], "Before": c["old"], "After": c["new"], "Why": _REASONS[c["reason"]],
+        } for c in result["severity_changed"]],
+        "Not compared (no definite answer in one scan)": [{
+            "Port": u["port"],
+            "Older scan": u["old_state"] or "not scanned",
+            "Newer scan": u["new_state"] or "not scanned",
+        } for u in result["unknown_ports"]],
+    }

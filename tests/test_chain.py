@@ -15,7 +15,9 @@ from test_migration import make_v2_db
 
 
 def scan(target="localhost", ip="127.0.0.1", open_port=8000, started="2026-11-09T10:00:00+00:00"):
-    results = [{"port": p, "state": "CLOSED", "detail": ""} for p in (7999, 8001) if p != open_port]
+    # Every port of the scanned range 7999-8001 gets a row, so moving the open port never
+    # leaves a port that was "never checked".
+    results = [{"port": p, "state": "CLOSED", "detail": ""} for p in (7999, 8000, 8001) if p != open_port]
     results.append({"port": open_port, "state": "OPEN", "detail": "", "banner": "HTTP/1.0 200 OK",
                     "service_info": {"service": "http", "product": "SimpleHTTP/0.6",
                                      "confidence": "high", "evidence": "banner",

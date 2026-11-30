@@ -1,4 +1,4 @@
-"""PortWatch web interface (read-only for now): History and Results.
+"""PortWatch web interface (read-only for now): History, Results and Drift.
 
 Start it from the PortWatch folder:
     streamlit run app.py
@@ -15,10 +15,11 @@ unsafe_allow_html, where it could render links, images or HTML.
 import streamlit as st
 
 import chain
+import drift
 import storage
 import ui_data
 
-PAGES = ["History", "Results"]
+PAGES = ["History", "Results", "Drift"]
 
 
 def show_history(db):
@@ -104,6 +105,63 @@ def show_results(db):
     st.caption(assessment["disclaimer"])
 
 
+def show_drift(db):
+    st.header("Drift")
+    scans = storage.list_scans(db)
+    pair = ui_data.default_pair(scans)
+    if pair is None:
+        st.info("Drift compares two saved scans, so it needs at least two. Run "
+                "`python run_scan.py` again and answer y to save.")
+        return
+
+    ids = [s["id"] for s in scans]
+    by_id = {s["id"]: s for s in scans}
+
+    def label(i):
+        return ui_data.scan_label(by_id[i])
+
+    older = st.selectbox("Older scan", ids, index=ids.index(pair[0]), format_func=label, key="drift_old")
+    newer = st.selectbox("Newer scan", ids, index=ids.index(pair[1]), format_func=label, key="drift_new")
+    if older == newer:
+        st.info("Choose two different scans.")
+        return
+
+    old, new = storage.load_scan(db, older), storage.load_scan(db, newer)
+    history = chain.verify(db)["scans"]
+    result = drift.compare_scans(old, new, verification=history)
+
+    if result["blocked_kind"] == "address":
+        st.warning("These scans are of different addresses, so they may not be the same system.")
+        st.text(result["blocked_reason"])
+        if st.checkbox("Compare anyway (the results may not describe the same system)"):
+            result = drift.compare_scans(old, new, allow_different_address=True, verification=history)
+
+    level, text = ui_data.drift_headline(result)
+    if not result["comparable"]:
+        getattr(st, level)(text)
+        st.text(result["blocked_reason"])
+        return
+    getattr(st, level)(text)
+
+    counts = ui_data.drift_counts(result)
+    for col, (name, value) in zip(st.columns(len(counts)), counts.items()):
+        col.metric(name, value)
+
+    for title, rows in ui_data.drift_tables(result).items():
+        if rows:
+            st.subheader(title)
+            st.dataframe(rows, hide_index=True)
+
+    # Warnings and notes can contain target names, so they are shown as plain text.
+    if result["warnings"] or result["notes"]:
+        with st.expander("Warnings and notes", expanded=bool(result["warnings"])):
+            for w in result["warnings"]:
+                st.text("WARNING: " + w)
+            for n in result["notes"]:
+                st.text("Note: " + n)
+    st.caption("A difference between two scans is evidence of change, not proof.")
+
+
 def main():
     st.set_page_config(page_title="PortWatch", layout="wide")
     st.sidebar.title("PortWatch")
@@ -124,8 +182,10 @@ def main():
     try:
         if page == "History":
             show_history(db)
-        else:
+        elif page == "Results":
             show_results(db)
+        else:
+            show_drift(db)
     finally:
         db.close()
 
