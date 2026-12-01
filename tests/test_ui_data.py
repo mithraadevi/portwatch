@@ -1,18 +1,22 @@
 import os
 import sqlite3
 import sys
+import socket
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import audit
 import chain
+import drift
 import storage
 import ui_data
-import drift
 from test_chain import scan as chained_scan
+from test_banner import FakeServer
 from test_drift import make_scan
 from test_migration import make_legacy_db, make_v2_db
 
@@ -183,6 +187,107 @@ class TestDriftHelpers(unittest.TestCase):
         tables = ui_data.drift_tables(result)
         self.assertEqual(tables["Service changes"][0]["Why"], "identification rules differ")
         self.assertEqual(tables["Severity changes"][0]["Why"], "identification rules differ")
+
+
+class TestNewScanHelpers(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = os.path.join(self.tmp.name, "portwatch.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_good_request_is_resolved(self):
+        resolved, problem = ui_data.check_request("127.0.0.1", 1, 10, 3.0, "auto")
+        self.assertIsNone(problem)
+        self.assertEqual((resolved["address"], resolved["version"]), ("127.0.0.1", 4))
+
+    def test_each_kind_of_bad_request_is_refused_with_a_reason(self):
+        bad = [("127.0.0.1", 10, 1, 3.0, "auto"),       # end before start
+               ("127.0.0.1", 0, 10, 3.0, "auto"),        # port out of range
+               ("127.0.0.1", 1, 10, 0.0, "auto"),        # timeout too small
+               ("127.0.0.1", 1, 10, 99.0, "auto"),       # timeout too large
+               ("127.0.0.1", 1, 20000, 3.0, "auto"),     # too many ports
+               ("   ", 1, 10, 3.0, "auto"),              # no target
+               ("127.0.0.1", 1, 10, 3.0, "5")]           # not an IP version
+        for args in bad:
+            resolved, problem = ui_data.check_request(*args)
+            self.assertIsNone(resolved, args)
+            self.assertTrue(problem, args)
+
+    def test_an_unresolvable_name_is_reported_with_the_name(self):
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror):
+            resolved, problem = ui_data.check_request("nothing.invalid", 1, 10, 3.0, "auto")
+        self.assertIsNone(resolved)
+        self.assertIn("nothing.invalid", problem)
+
+    def test_worst_case_time_estimate(self):
+        self.assertEqual(ui_data.estimate_seconds(1, 100, 2.0, workers=50), 4)
+        self.assertEqual(ui_data.estimate_seconds(1, 1024, 3.0), 63)      # 21 batches of 50 ports
+        self.assertEqual(ui_data.estimate_seconds(80, 80, 1.5), 2)
+
+    def test_run_scan_scans_the_confirmed_address_and_keeps_the_record(self):
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        resolved = {"address": "127.0.0.1", "version": 4, "all": ["127.0.0.1"]}
+        record = audit.acknowledgment_record()
+        try:
+            with mock.patch("scanner.resolve_target", side_effect=AssertionError("looked up again")):
+                result = ui_data.run_scan("some-name.test", server.port, server.port, 2.0, "auto",
+                                          resolved, record)
+        finally:
+            server.stop()
+        self.assertEqual(result["resolved_ip"], "127.0.0.1")
+        self.assertEqual(result["acknowledgment"], record)
+        entry = result["results"][0]
+        self.assertEqual(entry["state"], "OPEN")
+        self.assertEqual(entry["service_info"]["service"], "ssh")
+        self.assertTrue(result["config"]["banner_grabbing"])
+
+    def test_can_save_rules(self):
+        self.assertEqual(ui_data.can_save(self.path), (True, None))              # missing: will be created
+        make_db(self.path, scans=1)
+        self.assertEqual(ui_data.can_save(self.path), (True, None))              # a current database
+        os.remove(self.path)
+        make_v2_db(self.path)
+        ok, problem = ui_data.can_save(self.path)                                # an old one
+        self.assertFalse(ok)
+        self.assertIn("python storage.py", problem)
+        self.assertFalse(ui_data.can_save(self.tmp.name)[0])                     # a folder
+        text_file = os.path.join(self.tmp.name, "notes.db")
+        Path(text_file).write_text("not a database " * 100)
+        self.assertFalse(ui_data.can_save(text_file)[0])
+
+    def test_saving_creates_the_database_and_chains_each_scan(self):
+        first_id, first_fp = ui_data.save_scan_result(self.path, chained_scan())
+        second_id, second_fp = ui_data.save_scan_result(self.path, chained_scan())
+        self.assertEqual((first_id, second_id), (1, 2))
+        self.assertRegex(first_fp, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(first_fp, second_fp)
+        db = storage.connect(self.path)
+        result = chain.verify(db)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["verified"], 2)
+        self.assertEqual(result["latest_hash"], second_fp)
+        db.close()
+
+    def test_saving_never_touches_an_old_database(self):
+        make_v2_db(self.path)
+        before = Path(self.path).read_bytes()
+        with self.assertRaises(ValueError):
+            ui_data.save_scan_result(self.path, chained_scan())
+        self.assertEqual(Path(self.path).read_bytes(), before)
+        self.assertEqual(os.listdir(self.tmp.name), ["portwatch.db"])             # no backup either
+
+    def test_saving_to_a_folder_that_does_not_exist_is_a_clear_error(self):
+        with self.assertRaises(ValueError):
+            ui_data.save_scan_result(os.path.join(self.tmp.name, "no_such_folder", "x.db"), chained_scan())
+
+    def test_the_fingerprint_message_never_repeats_what_was_typed(self):
+        level, text = ui_data.anchor_message(None)
+        self.assertEqual(level, "error")
+        level, text = ui_data.anchor_message(3)
+        self.assertEqual(level, "success")
+        self.assertIn("#3", text)
 
 
 class TestTablesAndLabels(unittest.TestCase):

@@ -1,25 +1,33 @@
-"""PortWatch web interface (read-only for now): History, Results and Drift.
+"""PortWatch web interface: History, Results, Drift and New Scan.
 
 Start it from the PortWatch folder:
     streamlit run app.py
 
-Everything it shows comes from the saved scan database. It cannot scan anything,
-change a scan, or upgrade the database.
+History, Results and Drift only READ the saved scan database (it is opened read-only).
+New Scan is the one page that acts: it scans only after you confirm authorization for
+the exact address it resolved, and it saves only when you click Save.
 
-SAFETY RULE for this file: text that comes from scans (target names, banners, notes)
-is untrusted. It is displayed only with st.dataframe, st.text, st.code and st.json,
-which never interpret it. Never pass scan text to st.markdown, st.write or
-unsafe_allow_html, where it could render links, images or HTML.
+SAFETY RULES for this file
+  1. Text that comes from scans or from the user (target names, banners, notes, error
+     messages that repeat a target) is untrusted. Show it only with st.dataframe,
+     st.text, st.code and st.json, which never interpret it. Never pass it to
+     st.markdown, st.write, st.error/warning/info/success or unsafe_allow_html, where
+     it could render links, images or HTML. Those need fixed wording.
+  2. Scanning is switched off whenever the interface is reachable from the network.
+  3. A scan runs only after the confirmation box for the resolved address is ticked,
+     and it scans exactly that address.
 """
 
 import streamlit as st
 
+import audit
 import chain
 import drift
+import scanner
 import storage
 import ui_data
 
-PAGES = ["History", "Results", "Drift"]
+PAGES = ["History", "Results", "Drift", "New Scan"]
 
 
 def show_history(db):
@@ -33,6 +41,18 @@ def show_history(db):
         return
     st.dataframe(rows, hide_index=True)
     st.caption("Open the Results page to see the findings of any scan listed here.")
+
+    if verification["latest_hash"]:
+        with st.expander("Latest fingerprint (keep a copy outside this database)"):
+            st.code(verification["latest_hash"], language=None)
+            st.caption("This is the only way to notice if the newest scans are ever removed. "
+                       "Keep it in a note, an e-mail to yourself, or a commit message.")
+    with st.expander("Check a fingerprint you kept"):
+        kept = st.text_input("Fingerprint", key="anchor_input")
+        if kept.strip():
+            level, text = ui_data.anchor_message(chain.find_anchor(db, kept))
+            getattr(st, level)(text)
+
     with st.expander("What do these columns mean?"):
         st.text(
             "Authorization: 'recorded' means the operator confirmed permission before the scan.\n"
@@ -43,28 +63,8 @@ def show_history(db):
             "               'BROKEN' means the saved data no longer matches its fingerprint.")
 
 
-def show_results(db):
-    st.header("Results")
-    scans = storage.list_scans(db)
-    if not scans:
-        st.info("No saved scans yet. Run `python run_scan.py` and answer y to save a scan.")
-        return
-
-    by_id = {s["id"]: s for s in scans}
-    chosen = st.selectbox("Scan", options=list(by_id), format_func=lambda i: ui_data.scan_label(by_id[i]))
-    scan = storage.load_scan(db, chosen)
-    view = ui_data.scan_view(scan)
-
-    # History status of this scan.
-    verification = chain.verify(db)["scans"]
-    status = ui_data.history_status(verification, chosen)
-    if status == "broken":
-        st.error("This scan FAILED history verification: " + "; ".join(verification[chosen]["problems"]))
-    elif status == "pre-chain":
-        st.info("This scan was saved before fingerprints existed, so it cannot be verified.")
-    else:
-        st.success("This scan passed history verification.")
-
+def render_scan(scan, view):
+    """The report for one scan (saved or not): verdict, counts, findings and details."""
     assessment = view["assessment"]
     st.subheader(assessment["verdict"])
     cols = st.columns(5)
@@ -100,9 +100,35 @@ def show_results(db):
         for label, value in view["facts"]:
             st.text(f"{label}: {value}")
         st.json(scan["config"])
-        st.text("Fingerprint: " + (scan["fingerprint"] or "none (pre-chain scan)"))
+        st.text("Fingerprint: " + (scan.get("fingerprint") or "none (pre-chain or not saved yet)"))
 
     st.caption(assessment["disclaimer"])
+
+
+def show_results(db):
+    st.header("Results")
+    scans = storage.list_scans(db)
+    if not scans:
+        st.info("No saved scans yet. Run a scan on the New Scan page or with "
+                "`python run_scan.py`, and save it.")
+        return
+
+    by_id = {s["id"]: s for s in scans}
+    chosen = st.selectbox("Scan", options=list(by_id), format_func=lambda i: ui_data.scan_label(by_id[i]))
+    scan = storage.load_scan(db, chosen)
+    view = ui_data.scan_view(scan)
+
+    # History status of this scan.
+    verification = chain.verify(db)["scans"]
+    status = ui_data.history_status(verification, chosen)
+    if status == "broken":
+        st.error("This scan FAILED history verification: " + "; ".join(verification[chosen]["problems"]))
+    elif status == "pre-chain":
+        st.info("This scan was saved before fingerprints existed, so it cannot be verified.")
+    else:
+        st.success("This scan passed history verification.")
+
+    render_scan(scan, view)
 
 
 def show_drift(db):
@@ -110,8 +136,8 @@ def show_drift(db):
     scans = storage.list_scans(db)
     pair = ui_data.default_pair(scans)
     if pair is None:
-        st.info("Drift compares two saved scans, so it needs at least two. Run "
-                "`python run_scan.py` again and answer y to save.")
+        st.info("Drift compares two saved scans, so it needs at least two. Run a scan on the "
+                "New Scan page or with `python run_scan.py`, and save it.")
         return
 
     ids = [s["id"] for s in scans]
@@ -162,6 +188,99 @@ def show_drift(db):
     st.caption("A difference between two scans is evidence of change, not proof.")
 
 
+def show_new_scan(path):
+    st.header("New scan")
+    if ui_data.is_network_exposed(st.get_option("server.address")):
+        st.error("Scanning is switched off because this interface is reachable from other "
+                 "computers on your network. Anyone who could reach it could start scans from "
+                 "this computer. Restart it from the PortWatch folder with "
+                 "`streamlit run app.py` (or add `--server.address localhost`).")
+        return
+
+    st.warning("Only scan systems you own or have explicit permission to test, such as this "
+               "computer or a host provided for testing.")
+    target = st.text_input("Target (hostname or IP address)", value="localhost", key="ns_target")
+    cols = st.columns(4)
+    start = cols[0].number_input("Start port", min_value=1, max_value=65535, value=1, step=1, key="ns_start")
+    end = cols[1].number_input("End port", min_value=1, max_value=65535, value=1024, step=1, key="ns_end")
+    timeout = cols[2].number_input("Timeout (seconds)", min_value=0.1, max_value=float(scanner.MAX_TIMEOUT),
+                                   value=3.0, step=0.5, key="ns_timeout")
+    ip_version = cols[3].selectbox("IP version", ["auto", "4", "6"], key="ns_ip")
+    request = (target.strip(), int(start), int(end), float(timeout), ip_version)
+    st.caption("Use a timeout of 3 or more for this computer on Windows: closed local ports are "
+               "slow to refuse connections.")
+
+    # Step 1: resolve the target and show exactly which address would be scanned.
+    if st.button("Check target", key="ns_check"):
+        st.session_state.pop("ns_pending", None)
+        st.session_state.pop("ns_saved", None)
+        resolved, problem = ui_data.check_request(*request)
+        if resolved is None:
+            st.session_state.pop("ns_checked", None)
+            st.error("This request cannot be run.")
+            st.text(problem)                      # may repeat the target: plain text only
+        else:
+            rounds = st.session_state.get("ns_round", 0) + 1
+            st.session_state["ns_round"] = rounds
+            st.session_state["ns_checked"] = {"request": request, "resolved": resolved, "round": rounds}
+
+    checked = st.session_state.get("ns_checked")
+    if checked and checked["request"] != request:
+        st.info("The settings changed since the target was checked. Check the target again.")
+        checked = None
+
+    # Step 2: confirm authorization for that exact address, then scan it.
+    if checked:
+        resolved = checked["resolved"]
+        st.text(f"{request[0]} resolves to {resolved['address']} (IPv{resolved['version']}).")
+        others = [a for a in resolved["all"] if a != resolved["address"]]
+        if others:
+            st.text("The name also resolves to: " + ", ".join(others) + " (these will not be scanned).")
+        st.text(f"Worst case about {ui_data.estimate_seconds(request[1], request[2], request[3])} "
+                "seconds, if every port runs into the timeout.")
+        # The label is fixed wording plus a normalized IP address, so it is safe as Markdown.
+        agreed = st.checkbox(audit.ACK_TEXT.format(address=resolved["address"]),
+                             key=f"ns_ack_{checked['round']}")
+        if st.button("Run scan", key="ns_run", disabled=not agreed):
+            record = audit.acknowledgment_record()
+            with st.spinner("Scanning..."):
+                try:
+                    result = ui_data.run_scan(request[0], request[1], request[2], request[3],
+                                              request[4], resolved, record)
+                except ValueError as err:
+                    result = None
+                    st.error("The scan could not run.")
+                    st.text(str(err))
+            if result is not None:
+                st.session_state["ns_pending"] = result
+                st.session_state.pop("ns_saved", None)
+
+    saved = st.session_state.get("ns_saved")
+    if saved:
+        st.success(f"Saved as scan #{saved[0]}.")
+        st.text("Fingerprint (keep a copy outside the database):")
+        st.code(saved[1], language=None)
+
+    pending = st.session_state.get("ns_pending")
+    if pending:
+        st.success("The scan finished. It has not been saved yet.")
+        render_scan(pending, ui_data.scan_view(pending))
+        ok, problem = ui_data.can_save(path)
+        if not ok:
+            st.warning("This scan cannot be saved to the current database.")
+            st.text(problem)
+        elif st.button("Save this scan to history", key="ns_save"):
+            try:
+                scan_id, fingerprint = ui_data.save_scan_result(path, pending)
+            except ValueError as err:
+                st.error("The scan could not be saved.")
+                st.text(str(err))
+            else:
+                st.session_state["ns_saved"] = (scan_id, fingerprint)
+                st.session_state.pop("ns_pending", None)
+                st.rerun()
+
+
 def main():
     st.set_page_config(page_title="PortWatch", layout="wide")
     st.sidebar.title("PortWatch")
@@ -173,9 +292,15 @@ def main():
                    "folder with `streamlit run app.py`, or add `--server.address localhost`.")
 
     path = ui_data.db_path()
-    db, problem = ui_data.open_readonly(path)
     st.sidebar.text("Database: " + path)
-    st.sidebar.caption("Read-only view.")
+    st.sidebar.caption("History, Results and Drift are read-only. New Scan saves a scan only "
+                       "when you click Save.")
+
+    if page == "New Scan":
+        show_new_scan(path)
+        return
+
+    db, problem = ui_data.open_readonly(path)
     if db is None:
         st.error(problem)
         return

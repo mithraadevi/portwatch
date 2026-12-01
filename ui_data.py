@@ -4,9 +4,10 @@ Everything the interface needs to know is worked out here, in plain Python with 
 Streamlit import, so it can be tested like the rest of PortWatch. app.py only
 displays what these functions return.
 
-The interface is READ-ONLY for now. open_readonly() opens the database in SQLite's
-read-only mode, so no page can change a scan, add one, or upgrade the database by
-accident. (Upgrading is done once by running `python storage.py`.)
+Browsing is READ-ONLY. open_readonly() opens the database in SQLite's read-only mode,
+so no browsing page can change a scan, add one, or upgrade the database by accident.
+(Upgrading is done once by running `python storage.py`.) The only writing the interface
+does is save_scan_result(), which the New Scan page calls when you click Save.
 
 Scan data comes from other machines (banners) and from the user (target names), so
 it is UNTRUSTED text. The functions here return it unchanged and the interface shows
@@ -14,11 +15,13 @@ it only through widgets that never interpret it (tables, st.text, st.code, st.js
 never through Markdown or HTML.
 """
 
+import math
 import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+import banner
 import chain
 import risk
 import scanner
@@ -278,3 +281,81 @@ def drift_tables(result):
             "Newer scan": u["new_state"] or "not scanned",
         } for u in result["unknown_ports"]],
     }
+
+
+# ---------- New Scan page ----------
+
+def check_request(target, start, end, timeout, ip_version):
+    """Validate a scan request and resolve the target. Returns (resolved, None) or (None, message).
+
+    Uses exactly the checks the command-line tool uses. The message can contain the
+    target name, so it must be shown as plain text only.
+    """
+    try:
+        scanner.validate_scan_request(start, end, timeout, scanner.DEFAULT_WORKERS)
+        resolved = scanner.resolve_target(target, ip_version)
+    except ValueError as err:
+        return None, str(err)
+    return resolved, None
+
+
+def estimate_seconds(start, end, timeout, workers=None):
+    """Worst-case duration in seconds if every port runs into the timeout."""
+    workers = workers or scanner.DEFAULT_WORKERS
+    ports = end - start + 1
+    return int(math.ceil(math.ceil(ports / workers) * timeout))
+
+
+def run_scan(target, start, end, timeout, ip_version, resolved, acknowledgment):
+    """Scan the already-resolved (and already-acknowledged) address and identify services.
+
+    Mirrors run_scan.py: the scan uses exactly the address the user confirmed, and the
+    authorization record travels with the scan.
+    """
+    result = scanner.scan(target, start, end, timeout=timeout, ip_version=ip_version,
+                          resolved=resolved)
+    result["acknowledgment"] = acknowledgment
+    banner.enrich(result, timeout=max(timeout, 2.0))
+    return result
+
+
+def can_save(path):
+    """(True, None) if a scan can be saved to this database path, else (False, reason).
+
+    A missing file is fine (saving creates it). An existing file must be a current
+    PortWatch database; an old one is NOT upgraded here (run `python storage.py`).
+    """
+    if not Path(path).exists():
+        return True, None
+    conn, problem = open_readonly(path)
+    if conn is None:
+        return False, problem
+    conn.close()
+    return True, None
+
+
+def save_scan_result(path, result):
+    """Save a finished scan. Returns (scan_id, fingerprint). Raises ValueError if it cannot."""
+    ok, problem = can_save(path)
+    if not ok:
+        raise ValueError(problem)
+    try:
+        db = storage.connect(path)
+        try:
+            scan_id = storage.save_scan(db, result)
+            fingerprint = db.execute("SELECT record_hash FROM scans WHERE id = ?",
+                                     (scan_id,)).fetchone()[0]
+        finally:
+            db.close()
+    except sqlite3.Error as err:
+        raise ValueError(f"The scan could not be saved ({err}).")
+    return scan_id, fingerprint
+
+
+def anchor_message(found_scan_id):
+    """(level, text) for the fingerprint check. Never repeats what the user typed."""
+    if found_scan_id is None:
+        return "error", ("No scan in this database has that fingerprint. The scan was removed or "
+                         "altered, or the fingerprint was copied incorrectly. Check the copy first.")
+    return "success", (f"That fingerprint belongs to scan #{found_scan_id}, and the scan is still "
+                       "in the history.")

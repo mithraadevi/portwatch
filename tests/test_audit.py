@@ -42,6 +42,15 @@ class TestAcknowledgment(unittest.TestCase):
             self.assertEqual(audit.current_operator(), "unknown")
 
 
+class TestAcknowledgmentRecord(unittest.TestCase):
+    def test_the_record_has_the_same_shape_whoever_asks(self):
+        record = audit.acknowledgment_record()
+        self.assertEqual(set(record), {"operator", "acknowledged_at", "text_version"})
+        self.assertEqual(record["text_version"], audit.ACK_VERSION)
+        prompted = audit.require_acknowledgment("127.0.0.1", input_fn=lambda prompt: "y")
+        self.assertEqual(set(prompted), set(record))
+
+
 class TestScanUsesTheAcknowledgedAddress(unittest.TestCase):
     def test_pre_resolved_address_is_not_looked_up_again(self):
         server = socket.socket()

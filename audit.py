@@ -28,6 +28,20 @@ def current_operator():
     return name or "unknown"
 
 
+def acknowledgment_record():
+    """The record stored with a scan once the user has confirmed authorization.
+
+    The command line calls this after a 'yes' at the prompt; the web interface calls
+    it after the confirmation box is ticked. Callers must only call it AFTER the
+    confirmation, and for the exact address that was shown to the user.
+    """
+    return {
+        "operator": current_operator(),
+        "acknowledged_at": datetime.now(timezone.utc).isoformat(),
+        "text_version": ACK_VERSION,
+    }
+
+
 def require_acknowledgment(address, input_fn=input):
     """Ask the user to confirm authorization for this exact address.
 
@@ -37,8 +51,4 @@ def require_acknowledgment(address, input_fn=input):
     answer = input_fn(ACK_TEXT.format(address=address) + " (y/n): ").strip().lower()
     if answer not in ("y", "yes"):
         return None
-    return {
-        "operator": current_operator(),
-        "acknowledged_at": datetime.now(timezone.utc).isoformat(),
-        "text_version": ACK_VERSION,
-    }
+    return acknowledgment_record()

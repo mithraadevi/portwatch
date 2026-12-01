@@ -1,16 +1,21 @@
 import importlib.util
 import os
 import sys
+import socket
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import chain
 import storage
 import ui_data
+from test_banner import FakeServer
 from test_chain import scan as chained_scan
 from test_migration import make_v2_db
 
@@ -243,6 +248,165 @@ class TestApp(unittest.TestCase):
         raw.close()
         at = self.go_to(self.start(), "Drift")                  # defaults to scans 2 and 3
         self.assertTrue(any("FAILED history verification" in t.value and "#2" in t.value for t in at.text))
+
+
+    # ---------- History: fingerprint ----------
+
+    def test_history_shows_the_latest_fingerprint_and_checks_a_kept_one(self):
+        self.fill(scans=2)
+        db = storage.connect(self.path)
+        latest = chain.verify(db)["latest_hash"]
+        first = db.execute("SELECT record_hash FROM scans WHERE id = 1").fetchone()[0]
+        db.close()
+        at = self.start()
+        self.assertIn(latest, [c.value for c in at.code])
+        at.text_input(key="anchor_input").set_value(first).run()
+        self.assertTrue(any("belongs to scan #1" in s.value for s in at.success))
+        at.text_input(key="anchor_input").set_value("0" * 64).run()
+        self.assertTrue(any("No scan in this database" in e.value for e in at.error))
+
+    def test_a_typed_fingerprint_is_never_repeated_as_markdown(self):
+        self.fill(scans=2)
+        hostile = "[x](http://evil.example) <b>y</b>"
+        at = self.start()
+        at.text_input(key="anchor_input").set_value(hostile).run()
+        self.assertEqual(list(at.exception), [])
+        for element in list(at.markdown) + list(at.error) + list(at.success) + list(at.warning) + list(at.info):
+            self.assertNotIn("evil.example", element.value)
+
+    # ---------- New Scan page ----------
+
+    def new_scan_form(self, port, **overrides):
+        """Open the New Scan page and fill the form for a single local port."""
+        at = self.go_to(self.start(), "New Scan")
+        values = {"ns_target": "127.0.0.1", "ns_start": port, "ns_end": port, "ns_timeout": 2.0}
+        values.update(overrides)
+        at.text_input(key="ns_target").set_value(values["ns_target"])
+        for key in ("ns_start", "ns_end", "ns_timeout"):
+            at.number_input(key=key).set_value(values[key])
+        return at.run()
+
+    def scan_through_the_page(self, port, save):
+        """Check, confirm, scan and optionally save, the way a person would. Returns the page."""
+        at = self.new_scan_form(port)
+        at.button(key="ns_check").click().run()
+        at.checkbox[0].check().run()
+        at.button(key="ns_run").click().run()
+        if save:
+            at.button(key="ns_save").click().run()
+        return at
+
+    def buttons(self, at, key):
+        return [b for b in at.button if b.key == key]
+
+    def test_a_scan_needs_the_confirmation_and_is_saved_only_when_asked(self):
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        try:
+            at = self.new_scan_form(server.port)
+            self.assertEqual(self.buttons(at, "ns_run"), [])                  # nothing to run yet
+            at.button(key="ns_check").click().run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any("resolves to 127.0.0.1" in t.value for t in at.text))
+            self.assertIn("127.0.0.1", at.checkbox[0].label)                  # permission for THAT address
+            self.assertTrue(at.button(key="ns_run").disabled)                 # not until the box is ticked
+            at.checkbox[0].check().run()
+            self.assertFalse(at.button(key="ns_run").disabled)
+            at.button(key="ns_run").click().run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any("not been saved yet" in s.value for s in at.success))
+            self.assertEqual(self.metrics(at)["Open"], "1")
+            self.assertFalse(os.path.exists(self.path))                       # scanned, but nothing saved
+            at.button(key="ns_save").click().run()
+            self.assertEqual(list(at.exception), [])
+            self.assertTrue(any("Saved as scan #1" in s.value for s in at.success))
+        finally:
+            server.stop()
+        db = storage.connect(self.path)
+        saved = storage.load_scan(db, 1)
+        self.assertEqual(saved["acknowledgment"]["text_version"], "1")        # the confirmation was recorded
+        self.assertTrue(saved["acknowledgment"]["operator"])
+        self.assertEqual(saved["results"][0]["service_info"]["service"], "ssh")
+        self.assertTrue(chain.verify(db)["ok"])
+        db.close()
+
+    def test_scans_saved_from_the_page_extend_the_same_chain(self):
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        try:
+            self.scan_through_the_page(server.port, save=True)
+            self.scan_through_the_page(server.port, save=True)                 # a second browser session
+        finally:
+            server.stop()
+        db = storage.connect(self.path)
+        result = chain.verify(db)
+        self.assertEqual((result["total"], result["verified"], result["ok"]), (2, 2, True))
+        db.close()
+
+    def test_changing_the_settings_cancels_the_confirmation(self):
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        try:
+            at = self.new_scan_form(server.port)
+            at.button(key="ns_check").click().run()
+            self.assertEqual(len(at.checkbox), 1)
+            at.number_input(key="ns_start").set_value(server.port - 1).run()
+            self.assertTrue(any("settings changed" in i.value for i in at.info))
+            self.assertEqual(len(at.checkbox), 0)
+            self.assertEqual(self.buttons(at, "ns_run"), [])
+        finally:
+            server.stop()
+
+    def test_a_new_check_needs_a_new_confirmation(self):
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        try:
+            at = self.new_scan_form(server.port)
+            at.button(key="ns_check").click().run()
+            at.checkbox[0].check().run()
+            self.assertFalse(at.button(key="ns_run").disabled)
+            at.button(key="ns_check").click().run()                            # checking again resets it
+            self.assertFalse(at.checkbox[0].value)
+            self.assertTrue(at.button(key="ns_run").disabled)
+        finally:
+            server.stop()
+
+    def test_a_bad_request_is_explained_and_cannot_be_confirmed(self):
+        at = self.new_scan_form(5000, ns_start=100, ns_end=50)
+        at.button(key="ns_check").click().run()
+        self.assertEqual(list(at.exception), [])
+        self.assertTrue(any("cannot be run" in e.value for e in at.error))
+        self.assertTrue(any("End port must be" in t.value for t in at.text))
+        self.assertEqual(len(at.checkbox), 0)
+
+    def test_an_unresolvable_hostile_target_name_is_shown_as_plain_text(self):
+        hostile = "[click](http://evil.example) <b>x</b>"
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror):
+            at = self.new_scan_form(5000, ns_target=hostile)
+            at.button(key="ns_check").click().run()
+        self.assertEqual(list(at.exception), [])
+        self.assertTrue(any(hostile in t.value for t in at.text))
+        for element in list(at.markdown) + list(at.error) + list(at.warning) + list(at.info) + list(at.success):
+            self.assertNotIn("evil.example", element.value)
+
+    def test_scanning_is_switched_off_when_the_interface_is_exposed(self):
+        with mock.patch("ui_data.is_network_exposed", return_value=True):
+            at = self.go_to(self.start(), "New Scan")
+        self.assertEqual(list(at.exception), [])
+        self.assertTrue(any("Scanning is switched off" in e.value for e in at.error))
+        self.assertEqual(len(at.text_input), 0)
+        self.assertEqual(self.buttons(at, "ns_check"), [])
+
+    def test_a_scan_cannot_be_saved_into_an_old_database_and_it_is_left_untouched(self):
+        make_v2_db(self.path)
+        before = Path(self.path).read_bytes()
+        server = FakeServer(greeting=b"SSH-2.0-OpenSSH_9.6\r\n")
+        try:
+            at = self.scan_through_the_page(server.port, save=False)
+        finally:
+            server.stop()
+        self.assertEqual(list(at.exception), [])
+        self.assertTrue(any("cannot be saved" in w.value for w in at.warning))
+        self.assertTrue(any("python storage.py" in t.value for t in at.text))
+        self.assertEqual(self.buttons(at, "ns_save"), [])
+        self.assertEqual(Path(self.path).read_bytes(), before)
+        self.assertEqual(os.listdir(self.tmp.name), ["portwatch.db"])
 
 
 if __name__ == "__main__":
